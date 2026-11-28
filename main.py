@@ -109,7 +109,7 @@ INSTRUMENTS = {
     "flute":           {"program": 73, "name": "Flute",            "role": "melody_high"},
     "clarinet":        {"program": 71, "name": "Clarinet",         "role": "harmony"},
     "clarinet_high":   {"program": 71, "name": "Clarinette Aiguë", "role": "harmony_high"},
-    "saxophone":       {"program": 65, "name": "Saxophone",        "role": "melody"},
+    "saxophone":       {"program": 65, "name": "Saxophone",        "role": "sax_section"},
     "trombone":        {"program": 57, "name": "Trombone",         "role": "bass_pad"},
     "tuba":            {"program": 58, "name": "Tuba",             "role": "bass_pad"},
     "organ":           {"program": 19, "name": "Organ",            "role": "melody"},
@@ -193,9 +193,10 @@ SOLO_SETTINGS = {
     "flute_solo":         {"shift": 12,  "range": (72, 96), "velocity": 96},
     "clarinet_solo":      {"shift": 0,   "range": (55, 88), "velocity": 96},
     "clarinet_high_solo": {"shift": 12,  "range": (72, 96), "velocity": 94},
-    "saxophone_solo":     {"shift": 0,   "range": (55, 88), "velocity": 98},
-    "saxophone_muted_solo": {"shift": 0, "range": (55, 88), "velocity": 70,
-                             "cc": {7: 115, 91: 20, 93: 0}, "fixed_velocity": True},
+    "saxophone_solo":     {"shift": 0,   "range": (56, 82), "velocity": 98, "sax": True, "legato": True},
+    "saxophone_muted_solo": {"shift": 0, "range": (56, 82), "velocity": 70,
+                             "cc": {7: 115, 91: 20, 93: 0}, "fixed_velocity": True,
+                             "sax": True, "legato": True, "expr_scale": 0.95},
     "trombone_solo":      {"shift": -12, "range": (40, 72), "velocity": 96},
     "trumpet_solo": {"shift": 0, "range": (55, 84), "velocity": 98},
     "tuba_solo": {"shift": -24, "range": (28, 58), "velocity": 96},
@@ -555,6 +556,38 @@ def _polish_solo_line(track: pretty_midi.Instrument, cfg: dict):
     for a, b in zip(notes, notes[1:]):
         if a.end > b.start - 0.005:
             a.end = max(a.start + 0.02, b.start - 0.005)
+    if cfg.get("sax"):
+        apply_sax_expression(track, cfg.get("expr_scale", 1.0))
+
+
+# --------------------------------------------------------------------------
+# SAXOPHONE : jeu réaliste
+#
+# Un saxophone est monophonique et vivant : attaque soufflée, nuance qui
+# gonfle puis retombe, vibrato qui s'installe sur les notes longues, notes
+# liées. Le patch GM seul (vélocité fixe, accords plaqués) sonne plat et
+# "orgue". On ajoute donc, note par note, de l'expression (CC11) et un
+# vibrato progressif (CC1), et la version "section" répartit les voix sur
+# de vrais saxophones monophoniques (alto, ténor, baryton).
+# --------------------------------------------------------------------------
+
+def apply_sax_expression(track: pretty_midi.Instrument, scale: float = 1.0):
+    notes = sorted(track.notes, key=lambda n: n.start)
+
+    def cc(num, val, t):
+        track.control_changes.append(pretty_midi.ControlChange(
+            number=num, value=max(0, min(127, int(round(val)))), time=max(0.0, t)))
+
+    for n in notes:
+        dur = n.end - n.start
+        cc(11, 100 * scale, n.start - 0.004)                  # attaque soufflée
+        cc(11, 127 * scale, n.start + min(0.09, dur * 0.3))  # la note s'ouvre
+        if dur > 0.45:
+            cc(11, 118 * scale, n.start + dur * 0.65)        # souffle qui retombe
+        cc(1, 0, n.start - 0.004)                            # vibrato remis à zéro
+        if dur > 0.55:
+            cc(1, 16, n.start + 0.30)                        # puis il s'installe
+            cc(1, 34, n.start + 0.60)
 
 
 def build_solo_track(name: str, chords, tempo: float, pulse=None) -> pretty_midi.Instrument:
@@ -1533,12 +1566,63 @@ def _set_pan(instrument: pretty_midi.Instrument, pan_value: int):
         pass  # certains environnements de test n'ont pas ControlChange, sans conséquence
 
 
+SAX_SECTION = (  # (suffixe de piste, programme GM, nom, registre, vélocité)
+    ("lead",  65, "Saxophone",         (56, 84), 100),   # alto
+    ("tenor", 66, "Saxophone ténor",   (46, 74), 74),
+    ("bari",  67, "Saxophone baryton", (36, 62), 70),
+)
+
+
+def build_sax_section(lines, pulse=None) -> dict:
+    """
+    `lines` : jusqu'à 3 lignes monophoniques (haut -> bas) de notes
+    pretty_midi. Chaque ligne est jouée par un VRAI saxophone monophonique
+    (alto / ténor / baryton), liée, avec temps forts accentués et expression.
+    Renvoie {clé de piste: Instrument}.
+    """
+    out = {}
+    for idx, line in enumerate(lines[:3]):
+        if not line:
+            continue
+        suffix, program, label, (low, high), base_vel = SAX_SECTION[idx]
+        track = pretty_midi.Instrument(program=program, name=midi_safe_track_name(label))
+        notes = sorted(line, key=lambda n: n.start)
+        for n, e in zip(notes, _legato_ends(notes)):
+            vel = base_vel
+            if idx == 0 and n.velocity:
+                vel = max(base_vel - 8, min(base_vel + 10, n.velocity))
+            track.notes.append(pretty_midi.Note(
+                velocity=_accent_velocity(pulse, n.start, vel),
+                pitch=clamp_to_range(n.pitch, low, high), start=n.start, end=e))
+        resolve_same_pitch_overlaps(track)
+        apply_sax_expression(track)
+        out["saxophone" if idx == 0 else f"__sax_{suffix}"] = track
+    return out
+
+
+def sax_lines_from_chords(chords) -> list:
+    """Trois lignes (haut, milieu, bas) tirées des accords, pour un fichier piano."""
+    lines = [[], [], []]
+    for chord in chords:
+        distinct, seen = [], set()
+        for n in sorted(chord, key=lambda x: -x.pitch):
+            if n.pitch not in seen:
+                seen.add(n.pitch)
+                distinct.append(n)
+        start = min(n.start for n in chord)
+        end = max(n.end for n in chord)
+        for k in range(min(3, len(distinct))):
+            lines[k].append(pretty_midi.Note(
+                velocity=distinct[k].velocity or 90, pitch=distinct[k].pitch, start=start, end=end))
+    return lines
+
+
 # Panoramique déterministe par instrument, pour que des voix ajoutées aux
 # hauteurs proches de la piste originale restent distinctes à l'oreille
 # même quand le volume seul ne suffit pas à les séparer.
 _PAN_BY_NAME = {
     "trumpet": 100, "flute": 30, "clarinet": 40, "clarinet_high": 20,
-    "saxophone": 92, "trombone": 105, "tuba": 112, "organ": 64,
+    "saxophone": 92, "__sax_tenor": 82, "__sax_bari": 100, "trombone": 105, "tuba": 112, "organ": 64,
     "choir": 64, "guitar": 25, "classical_guitar": 103, "bass_guitar": 64, "electric_guitar": 35,
     "piano_low": 64, "piano_medium": 64, "piano_high": 50,
     "synth_choir": 78, "synth_halo": 50, "synth_lead": 88, "synth_warm": 64,
@@ -1591,6 +1675,12 @@ def orchestrate(
         voice_key = VOICE_FOR_ROLE.get(role)
         if satb and voice_key and voice_key in satb and satb[voice_key]:
             all_tracks[name] = build_voice_double_track(name, satb[voice_key])
+        elif role == "sax_section":
+            if satb and satb.get("soprano"):
+                sax_lines = [satb.get("soprano"), satb.get("alto"), satb.get("tenor")]
+            else:
+                sax_lines = sax_lines_from_chords(chords)
+            all_tracks.update(build_sax_section(sax_lines, pulse))
         elif satb and role == "legato_strings" and satb.get("soprano"):
             all_tracks[name] = build_strings_satb_track(name, satb, pulse)
         else:
